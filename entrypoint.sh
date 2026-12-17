@@ -1,0 +1,162 @@
+#!/bin/sh
+# Entrypoint for headscale: materializes config and policy files before
+# launching the daemon. Two configuration modes:
+#
+# 1. Full content mode — HEADSCALE_CONFIG_CONTENT holds the complete
+#    config.yaml. When set, every individual config env var below is IGNORED.
+# 2. Parameter mode — no HEADSCALE_CONFIG_CONTENT: the entrypoint renders a
+#    platform-shaped config from individual env vars:
+#      HEADSCALE_SERVER_URL          (required) public URL clients connect to
+#      HEADSCALE_LISTEN_PORT         default 8080
+#      HEADSCALE_BASE_DOMAIN         MagicDNS base domain, default tailnet.internal
+#      HEADSCALE_GLOBAL_NAMESERVERS  comma-separated, default 1.1.1.1,1.0.0.1
+#      HEADSCALE_SPLIT_DNS_ZONES     comma-separated zones resolved by the
+#                                    cluster resolver (optional)
+#      HEADSCALE_SPLIT_DNS_RESOLVERS comma-separated resolver IPs for the split
+#                                    zones; defaults to the pod's own nameserver
+#                                    from /etc/resolv.conf (the CoreDNS
+#                                    ClusterIP on Kubernetes)
+#
+# The ACL policy is independent of the mode:
+#   HEADSCALE_POLICY_CONTENT — full content of policy.hujson; in parameter mode
+#   a default allow-all policy is generated when unset.
+#
+# Env var content is the source of truth: every restart overwrites the files
+# on disk. The _CONTENT suffix avoids colliding with headscale's Viper loader
+# (HEADSCALE_CONFIG without suffix is interpreted as a file path).
+set -eu
+
+CONFIG_PATH="/etc/headscale/config.yaml"
+POLICY_PATH="/etc/headscale/policy.hujson"
+
+# First nameserver of the container itself — on Kubernetes, the CoreDNS
+# ClusterIP.
+first_resolver() {
+  awk '/^nameserver /{print $2; exit}' /etc/resolv.conf 2>/dev/null || true
+}
+
+# Renders "  - item" lines (given indent) from a comma-separated list.
+yaml_list() {
+  _indent="$1"
+  _list="$2"
+  IFS=','
+  for _item in $_list; do
+    _item="$(printf '%s' "$_item" | tr -d ' ')"
+    [ -z "$_item" ] && continue
+    printf '%s- %s\n' "$_indent" "$_item"
+  done
+  unset IFS
+}
+
+if [ -n "${HEADSCALE_CONFIG_CONTENT:-}" ]; then
+  printf '%s' "$HEADSCALE_CONFIG_CONTENT" > "$CONFIG_PATH"
+  echo "entrypoint: wrote $CONFIG_PATH from HEADSCALE_CONFIG_CONTENT ($(wc -c < "$CONFIG_PATH") bytes); individual HEADSCALE_* config vars are ignored in this mode"
+else
+  if [ -z "${HEADSCALE_SERVER_URL:-}" ]; then
+    echo "entrypoint: ERROR: set HEADSCALE_SERVER_URL (or provide the full config via HEADSCALE_CONFIG_CONTENT)" >&2
+    exit 1
+  fi
+  LISTEN_PORT="${HEADSCALE_LISTEN_PORT:-8080}"
+  BASE_DOMAIN="${HEADSCALE_BASE_DOMAIN:-tailnet.internal}"
+  GLOBAL_NAMESERVERS="${HEADSCALE_GLOBAL_NAMESERVERS:-1.1.1.1,1.0.0.1}"
+
+  SPLIT_BLOCK=""
+  if [ -n "${HEADSCALE_SPLIT_DNS_ZONES:-}" ]; then
+    RESOLVERS="${HEADSCALE_SPLIT_DNS_RESOLVERS:-$(first_resolver)}"
+    if [ -z "$RESOLVERS" ]; then
+      echo "entrypoint: ERROR: no resolver for split DNS (set HEADSCALE_SPLIT_DNS_RESOLVERS)" >&2
+      exit 1
+    fi
+    SPLIT_BLOCK="$(
+      printf '    split:\n'
+      IFS=','
+      for zone in $HEADSCALE_SPLIT_DNS_ZONES; do
+        zone="$(printf '%s' "$zone" | tr -d ' ')"
+        [ -z "$zone" ] && continue
+        printf '      %s:\n' "$zone"
+        yaml_list '        ' "$RESOLVERS"
+      done
+    )"
+  fi
+
+  {
+    printf 'server_url: %s\n' "$HEADSCALE_SERVER_URL"
+    printf 'listen_addr: 0.0.0.0:%s\n' "$LISTEN_PORT"
+    cat <<'STATIC'
+metrics_listen_addr: 127.0.0.1:9090
+grpc_listen_addr: 127.0.0.1:50443
+grpc_allow_insecure: false
+noise:
+  private_key_path: /var/lib/headscale/noise_private.key
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+derp:
+  server:
+    enabled: false
+  urls:
+    - https://controlplane.tailscale.com/derpmap/default
+  auto_update_enabled: true
+  update_frequency: 3h
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+    write_ahead_log: true
+dns:
+  magic_dns: true
+STATIC
+    printf '  base_domain: %s\n' "$BASE_DOMAIN"
+    printf '  override_local_dns: true\n'
+    printf '  nameservers:\n'
+    printf '    global:\n'
+    yaml_list '      ' "$GLOBAL_NAMESERVERS"
+    if [ -n "$SPLIT_BLOCK" ]; then
+      printf '%s\n' "$SPLIT_BLOCK"
+    fi
+    cat <<'STATIC'
+policy:
+  mode: file
+  path: /etc/headscale/policy.hujson
+unix_socket: /var/run/headscale/headscale.sock
+unix_socket_permission: "0770"
+log:
+  level: info
+  format: text
+STATIC
+  } > "$CONFIG_PATH"
+  echo "entrypoint: rendered $CONFIG_PATH from individual env vars ($(wc -c < "$CONFIG_PATH") bytes)"
+fi
+
+if [ -n "${HEADSCALE_POLICY_CONTENT:-}" ]; then
+  printf '%s' "$HEADSCALE_POLICY_CONTENT" > "$POLICY_PATH"
+  echo "entrypoint: wrote $POLICY_PATH from HEADSCALE_POLICY_CONTENT ($(wc -c < "$POLICY_PATH") bytes)"
+elif [ ! -s "$POLICY_PATH" ] && [ -z "${HEADSCALE_CONFIG_CONTENT:-}" ]; then
+  cat > "$POLICY_PATH" <<'POLICY'
+{
+  // Default allow-all policy generated by the entrypoint. Tighten it via the
+  // HEADSCALE_POLICY_CONTENT env var (or the admin UI when policy.mode is
+  // database).
+  "acls": [
+    { "action": "accept", "src": ["*"], "dst": ["*:*"] },
+  ],
+}
+POLICY
+  echo "entrypoint: wrote default allow-all $POLICY_PATH (override via HEADSCALE_POLICY_CONTENT)"
+fi
+
+missing=0
+if [ ! -s "$CONFIG_PATH" ]; then
+  echo "entrypoint: ERROR: $CONFIG_PATH is missing or empty (set HEADSCALE_CONFIG_CONTENT or the individual env vars)" >&2
+  missing=1
+fi
+if [ ! -s "$POLICY_PATH" ]; then
+  echo "entrypoint: ERROR: $POLICY_PATH is missing or empty (set HEADSCALE_POLICY_CONTENT or mount the file)" >&2
+  missing=1
+fi
+if [ "$missing" -ne 0 ]; then
+  exit 1
+fi
+
+exec headscale "$@"
